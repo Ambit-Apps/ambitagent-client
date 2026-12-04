@@ -906,7 +906,9 @@ async function createRuntimeCtx({
       // POST is upsert-on-(run_id, approval_key). Existing row returns
       // as-is; a fresh row is created + task_run flipped to awaiting_input
       // server-side. Either way we get the current state back.
-      const createRes = await adminFetch(config, '/rest/run-approvals/runtime', {
+      // Upsert, so a retry after a dropped connection cannot make a second
+      // review. Everything the run has read so far rides on this call.
+      const createRes = await retryOnDrop(() => adminFetch(config, '/rest/run-approvals/runtime', {
         method: 'POST',
         body: {
           run_id: Number(runId),
@@ -922,7 +924,11 @@ async function createRuntimeCtx({
               : undefined,
         },
         signal,
-      });
+      }), signal, (err, attempt) =>
+        log.warn(
+          { runId, key, attempt, err: (err as Error)?.message },
+          'ctx.awaitApproval: creating the review failed (connection dropped), retrying',
+        ));
       if (!createRes.ok) {
         const body = await createRes.text().catch(() => '');
         throw new Error(
@@ -962,22 +968,41 @@ async function createRuntimeCtx({
         if (signal?.aborted) throw signal.reason ?? new CancelledError();
         await new Promise((r) => setTimeout(r, POLL_MS));
         if (signal?.aborted) throw signal.reason ?? new CancelledError();
-        const pollRes = await adminFetch(
-          config,
-          `/rest/run-approvals/runtime/${approvalId}`,
-          { signal },
-        );
-        if (!pollRes.ok) {
-          // Transient network / admin restart — log and keep polling.
-          // A truly persistent outage will eventually surface as a
-          // WS-connection drop and reconnect at the framework level.
+        // ── A DROPPED CONNECTION IS A RETRY, NOT THE END OF THE RUN ──
+        // A non-2xx answer was always retried, but a connection that closed
+        // mid-request THROWS ("TypeError: terminated" from undici), and that
+        // escaped this loop and failed the run. CG's dispute runs 509 and 526
+        // died this way while parked on the review screen — 526 only 68
+        // seconds after it paused — taking a whole read of Amazon with them.
+        // A person can take hours over a review; the poll has to outlast
+        // every blip, admin restart and laptop wake in that time.
+        let run_approval: RunApprovalDTO;
+        try {
+          const pollRes = await adminFetch(
+            config,
+            `/rest/run-approvals/runtime/${approvalId}`,
+            { signal },
+          );
+          if (!pollRes.ok) {
+            // Transient network / admin restart — log and keep polling.
+            // A truly persistent outage will eventually surface as a
+            // WS-connection drop and reconnect at the framework level.
+            log.warn(
+              { runId, approvalId, status: pollRes.status },
+              'ctx.awaitApproval: poll returned non-2xx, retrying',
+            );
+            continue;
+          }
+          ({ run_approval } = (await pollRes.json()) as { run_approval: RunApprovalDTO });
+        } catch (err) {
+          // Cancelling the run aborts this fetch too; that one must end it.
+          if (signal?.aborted) throw signal.reason ?? new CancelledError();
           log.warn(
-            { runId, approvalId, status: pollRes.status },
-            'ctx.awaitApproval: poll returned non-2xx, retrying',
+            { runId, approvalId, err: (err as Error)?.message },
+            'ctx.awaitApproval: poll failed (connection dropped), retrying',
           );
           continue;
         }
-        const { run_approval } = (await pollRes.json()) as { run_approval: RunApprovalDTO };
         const done = readTerminal(run_approval, spec.payload);
         if (done) return done;
       }
@@ -1083,6 +1108,30 @@ function profileNameFor(msg: RunTaskMessage): string {
  *  Accepts an optional AbortSignal so callers plumb the run's cancel
  *  signal through — a long AI/products request that started before
  *  cancel aborts immediately instead of hanging until admin responds. */
+/**
+ * Retry a request whose CONNECTION failed (it threw), never one that got an
+ * answer — a 4xx/5xx is the caller's to judge. An aborted signal ends it at
+ * once: that is the run being cancelled, not the network.
+ */
+export async function retryOnDrop<T>(
+  attempt: () => Promise<T>,
+  signal?: AbortSignal,
+  onRetry?: (err: unknown, attempt: number) => void,
+  tries = 5,
+  waitMs = 2_000,
+): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await attempt();
+    } catch (err) {
+      if (signal?.aborted) throw signal.reason ?? err;
+      if (i >= tries) throw err;
+      onRetry?.(err, i);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+}
+
 async function adminFetch(
   config: ExecutorConfig,
   path: string,
