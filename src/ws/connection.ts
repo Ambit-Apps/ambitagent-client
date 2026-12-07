@@ -9,6 +9,7 @@ import type {
 import type { Config } from '../config.js';
 import type { Logger } from '../log.js';
 import { summarizeFrame } from './redact.js';
+import { parseUpdateClient } from '../update/self-update.js';
 
 /**
  * Outbound-only WebSocket connection to the admin control plane.
@@ -42,6 +43,10 @@ function parseAdminMessage(raw: string): AdminToRuntime | null {
       case 'cancel':
       case 'update_now':
         return msg as AdminToRuntime;
+      case 'update_client':
+        // Validated field by field: its values end up in a download URL
+        // and in file names on this machine.
+        return parseUpdateClient(msg);
       default:
         return null;
     }

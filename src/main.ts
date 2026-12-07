@@ -5,6 +5,7 @@ import { createConnection } from './ws/connection.js';
 import { createRealExecutor, CancelledError } from './runner/executor.js';
 import { startChromeManager } from './chrome/manager.js';
 import type { AdminToRuntime } from './protocol/ws.js';
+import { createSelfUpdater } from './update/self-update.js';
 
 /**
  * Daemon entry. Loads config, opens the outbound WebSocket, and hangs
@@ -66,9 +67,39 @@ async function main(): Promise<void> {
   // are safely ignored (map miss = "run already gone").
   const activeRuns = new Map<string, AbortController>();
 
+  // Assigned below; the updater calls it on Windows once the elevated
+  // installer has taken over, so this process gets out of its way.
+  let shutdown: (signal: string) => Promise<void> = async () => {};
+
+  // Self-update — only ever started by a person clicking Update in the
+  // portal (the admin sends `update_client` for nothing else).
+  const updater = createSelfUpdater({
+    config,
+    log,
+    send: (m) => conn.send(m),
+    activeRunCount: () => activeRuns.size,
+    exitForUpdate: () => void shutdown('self-update'),
+  });
+
   conn.on('message', (msg: AdminToRuntime) => {
     switch (msg.type) {
       case 'run_task': {
+        // An update has been accepted and this daemon is about to be
+        // replaced: starting a run now would be killed half-way through.
+        if (updater.isUpdating()) {
+          log.warn({ runId: msg.runId }, 'run_task refused — self-update in progress');
+          conn.send({
+            type: 'run_event',
+            runId: msg.runId,
+            kind: 'error',
+            ts: Date.now(),
+            payload: {
+              message:
+                'This computer is updating its Ambit Agent. Run this again in a few minutes, once it is back online.',
+            },
+          });
+          return;
+        }
         // Fire and forget — the executor emits events back via
         // conn.send(). Failures inside the executor are caught here
         // and surfaced as an `error` event so the admin doesn't have
@@ -106,12 +137,18 @@ async function main(): Promise<void> {
         return;
       }
       case 'update_now':
-        log.info({ releaseId: msg.releaseId }, 'update_now received (updater not wired yet)');
+        log.info({ releaseId: msg.releaseId }, 'update_now received (superseded by update_client; ignoring)');
+        return;
+      case 'update_client':
+        updater.handle(msg).catch((err: Error) => {
+          // handle() reports its own failures; this is a last resort.
+          log.error({ err: err.message }, 'self-update threw');
+        });
         return;
     }
   });
 
-  const shutdown = async (signal: string) => {
+  shutdown = async (signal: string) => {
     log.info({ signal }, 'shutdown signal received');
     await conn.stop();
     // Kill the managed Chrome we launched so it doesn't outlive the

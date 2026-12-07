@@ -16,7 +16,8 @@
 export type RuntimeToAdmin =
   | HelloMessage
   | HeartbeatMessage
-  | RunEventMessage;
+  | RunEventMessage
+  | UpdateStatusMessage;
 
 export interface HelloMessage {
   type: 'hello';
@@ -94,7 +95,8 @@ export interface ArtifactPayload {
 export type AdminToRuntime =
   | RunTaskMessage
   | CancelMessage
-  | UpdateNowMessage;
+  | UpdateNowMessage
+  | UpdateClientMessage;
 
 /**
  * Browser configuration for a `runtime_type: browser` task. Sourced from
@@ -180,4 +182,47 @@ export interface CancelMessage {
 export interface UpdateNowMessage {
   type: 'update_now';
   releaseId: string;
+}
+
+/**
+ * Admin → runtime: "update yourself to this release". Sent ONLY when a
+ * person clicks Update in the portal (POST /rest/runtimes/:id/update) —
+ * never on a schedule, never automatically.
+ *
+ * The runtime fetches the release bundle for its own platform from
+ * GET /rest/client-releases/runtime-bundle (authenticated with its
+ * enrollment token), unpacks it and launches the platform installer so
+ * that it outlives the daemon it replaces. It answers with
+ * `update_status`.
+ *
+ * Runtimes built before this message existed do not recognise it and
+ * drop it as unparseable; the portal therefore offers the button only to
+ * builds new enough to act on it.
+ */
+export interface UpdateClientMessage {
+  type: 'update_client';
+  /** ClientRelease.id, as a string like every other id on this wire. */
+  releaseId: string;
+  /** ClientRelease.version, e.g. "20261206-101500-abc1234". */
+  version: string;
+}
+
+/**
+ * Runtime → admin: how an `update_client` went, in a plain sentence a
+ * customer can read on the portal.
+ *
+ *   started — the installer is launched; this daemon is about to be
+ *             replaced. The new build reports itself via `hello.version`.
+ *   failed  — something went wrong before the installer took over
+ *             (download, unpack, launch, the Windows prompt declined).
+ *             The daemon keeps running on its current version.
+ *   refused — the runtime would not start (a run is in progress, an
+ *             update is already under way, unsupported install).
+ */
+export interface UpdateStatusMessage {
+  type: 'update_status';
+  releaseId: string;
+  version: string;
+  state: 'started' | 'failed' | 'refused';
+  message: string;
 }
