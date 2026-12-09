@@ -84,11 +84,27 @@ function Restore-PreviousApp {
     if (-not $script:AppSetAside -or -not (Test-Path -LiteralPath $script:AppSetAside)) { return }
     $app = $AppDir
     Write-Host "[install] Putting the previous version back." -ForegroundColor Yellow
+    # A failed build fails INSIDE the new app folder (Push-Location for npm
+    # ci / npm run build), and Windows will not delete a folder this
+    # process is sitting in. Step out first.
+    try { Set-Location -LiteralPath $env:SystemRoot } catch { }
     try {
         if (Test-Path -LiteralPath $app) { Remove-Item -Recurse -Force -LiteralPath $app -ErrorAction Stop }
         Rename-Item -LiteralPath $script:AppSetAside -NewName 'app' -ErrorAction Stop
         $script:AppSetAside = $null
-        Write-Host "[install] The previous version is back in place. Restart the computer, or sign out and in, to start it." -ForegroundColor Yellow
+        # The update stopped the agent before setting it aside. Start it
+        # again, so a failed update leaves the computer working exactly as
+        # before instead of offline until someone restarts it. The task
+        # still exists here: it is only replaced after a successful build.
+        $started = $false
+        if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+            try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; $started = $true } catch { }
+        }
+        if ($started) {
+            Write-Host "[install] The previous version is back in place and running again. Nothing changed on this computer." -ForegroundColor Yellow
+        } else {
+            Write-Host "[install] The previous version is back in place. Restart the computer, or sign out and in, to start it." -ForegroundColor Yellow
+        }
     } catch {
         Write-Host "[install] Could not put the previous version back: $($_.Exception.Message). It is in $($script:AppSetAside)." -ForegroundColor Red
     }
