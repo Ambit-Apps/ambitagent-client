@@ -186,6 +186,35 @@ if (-not $AdminUrl -or -not $EnrollmentToken) {
 # desktop user, so we take the *interactive* user as the default and
 # offer to override.
 $CurrentInteractiveUser = & whoami
+
+# --- an update keeps the user the agent already runs as --------------
+# On a machine that already has the Ambit Agent, re-running this script is
+# an UPDATE, and the right user is the one the existing task runs as -- not
+# whoever approved the Windows prompt. Those differ when an Administrator
+# account approves on someone else's laptop (a remote session, an office
+# PC without admin rights): the default below would then be the admin, the
+# task would move to them, and the agent would stop starting for the
+# person who actually uses the machine. So reuse it, and skip the
+# question: the updater should be double-click and "Yes", nothing else.
+#
+# Only a user Windows can still resolve is reused. Anything odd (the
+# account was deleted, the task runs as SYSTEM) falls through to the
+# prompt exactly as a first install does.
+if (-not $RunAsUser) {
+    $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $existingUser = if ($existingTask) { [string]$existingTask.Principal.UserId } else { '' }
+    if ($existingUser -and $existingUser -notmatch '^(SYSTEM|NT AUTHORITY\\.*|LOCAL SERVICE|NETWORK SERVICE)$') {
+        try {
+            [void](New-Object System.Security.Principal.NTAccount($existingUser)).Translate(
+                [System.Security.Principal.SecurityIdentifier])
+            $RunAsUser = $existingUser
+            Write-Info "Updating: keeping the user the Ambit Agent already runs as ($RunAsUser)."
+        } catch {
+            Write-Warn "The existing task runs as '$existingUser', which Windows can no longer find -- asking instead."
+        }
+    }
+}
+
 if (-not $RunAsUser) {
     if ([Environment]::UserInteractive) {
         $prompt = "Run task as user [default: $CurrentInteractiveUser]"
