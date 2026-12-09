@@ -71,7 +71,35 @@ $TaskName      = 'AmbitAgentRuntime'
 
 function Write-Info { param($m) Write-Host "[install] $m" -ForegroundColor Cyan }
 function Write-Warn { param($m) Write-Host "[install] $m" -ForegroundColor Yellow }
-function Write-Fail { param($m) Write-Host "[install] $m" -ForegroundColor Red; exit 1 }
+function Write-Fail { param($m) Write-Host "[install] $m" -ForegroundColor Red; Restore-PreviousApp; exit 1 }
+
+# --- a failed update puts the previous version back --------------------
+# An update sets the installed program aside (app -> app.before-update)
+# before extracting the new one. If anything after that fails, the old
+# version goes back, so a failed update leaves the machine exactly as it
+# was instead of with an empty app folder. $script:AppSetAside is set only
+# once the rename has succeeded.
+$script:AppSetAside = $null
+function Restore-PreviousApp {
+    if (-not $script:AppSetAside -or -not (Test-Path -LiteralPath $script:AppSetAside)) { return }
+    $app = $AppDir
+    Write-Host "[install] Putting the previous version back." -ForegroundColor Yellow
+    try {
+        if (Test-Path -LiteralPath $app) { Remove-Item -Recurse -Force -LiteralPath $app -ErrorAction Stop }
+        Rename-Item -LiteralPath $script:AppSetAside -NewName 'app' -ErrorAction Stop
+        $script:AppSetAside = $null
+        Write-Host "[install] The previous version is back in place. Restart the computer, or sign out and in, to start it." -ForegroundColor Yellow
+    } catch {
+        Write-Host "[install] Could not put the previous version back: $($_.Exception.Message). It is in $($script:AppSetAside)." -ForegroundColor Red
+    }
+}
+# Errors PowerShell throws on its own ($ErrorActionPreference = 'Stop')
+# never reach Write-Fail; this catches them so they restore too.
+trap {
+    Write-Host "[install] $_" -ForegroundColor Red
+    Restore-PreviousApp
+    exit 1
+}
 
 # --- existing config ------------------------------------------------
 # Read the config this machine is ALREADY running before writing a new
@@ -317,9 +345,45 @@ foreach ($d in @($InstallRoot, $BrowsersDir, $DataDir, $LogsDir)) {
 # Wipe the previous $AppDir so stale files never sneak into a new
 # release. The Chrome profile lives in the user's home dir, NOT here,
 # so this doesn't touch customer sessions.
+#
+# ON AN UPDATE THE AGENT IS RUNNING FROM THIS FOLDER. Deleting it in place
+# used to fail halfway: Remove-Item emptied the folder, then Windows refused
+# the folder itself (the agent's working directory), and the install
+# stopped -- leaving a machine whose agent ran from memory and would not
+# start again (2026-12-09). So: stop the agent, then MOVE the folder aside
+# (a rename is all-or-nothing), and only delete it once the new version is
+# built. The self-updater does the same before it calls this script.
 if (Test-Path $AppDir) {
-    Write-Info "Removing previous $AppDir..."
-    Remove-Item -Recurse -Force $AppDir
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Write-Info "Stopping the running Ambit Agent..."
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    }
+    # The task's wrapper first (it would restart node), then every node
+    # running from the install folder -- the agent and any agent run it
+    # started. Matched on the command line, so no other node is touched.
+    $mine = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.CommandLine -and $_.CommandLine -like "*$InstallRoot*" -and
+        ($_.Name -eq 'node.exe' -or ($_.Name -match '^(powershell|pwsh)\.exe$' -and $_.CommandLine -like '*run-daemon.ps1*'))
+    } | Sort-Object { if ($_.Name -eq 'node.exe') { 1 } else { 0 } }
+    foreach ($p in $mine) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+
+    $aside = "$AppDir.before-update"
+    if (Test-Path -LiteralPath $aside) { Remove-Item -Recurse -Force -LiteralPath $aside -ErrorAction SilentlyContinue }
+    $deadline = (Get-Date).AddSeconds(30)
+    while ($true) {
+        try {
+            Rename-Item -LiteralPath $AppDir -NewName (Split-Path $aside -Leaf) -ErrorAction Stop
+            $script:AppSetAside = $aside
+            break
+        } catch {
+            if ((Get-Date) -gt $deadline) {
+                Write-Fail ("Could not replace $AppDir -- something is still using it ($($_.Exception.Message)). " +
+                    "Nothing was changed. Restart the computer and run this again.")
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    Write-Info "Set the previous version aside."
 }
 Write-Info "Extracting $($Payload.Name) to $AppDir..."
 Expand-Archive -Path $Payload.FullName -DestinationPath $AppDir -Force
@@ -563,6 +627,12 @@ if (Test-Path $PolicyTool) {
 }
 
 Write-Host ""
+# The new version is built and the task registered: the old one can go.
+if ($script:AppSetAside) {
+    Remove-Item -Recurse -Force -LiteralPath $script:AppSetAside -ErrorAction SilentlyContinue
+    $script:AppSetAside = $null
+}
+
 Write-Host "[install] Done."
 Write-Host ""
 Write-Host "  Task status:      Get-ScheduledTask -TaskName $TaskName | Format-List State,LastRunTime,LastTaskResult"
