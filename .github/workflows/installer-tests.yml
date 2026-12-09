@@ -1,0 +1,70 @@
+# Every push to dev or main, and every pull request: the daemon's own tests,
+# and the real installers run twice on throwaway Windows and Mac machines --
+# once as an install, once as an update -- plus an update that fails.
+#
+# Why: from 2026-10-14 to 2026-12-09 every Windows installer crashed when
+# run on a computer that already had the Ambit Agent. Nothing ever ran the
+# installer a second time, so nobody knew until a customer update did.
+name: Tests
+
+on:
+  push:
+    branches: [dev, main, 'ci/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  daemon:
+    name: Daemon typecheck and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  windows:
+    name: Windows install, update, failed update
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Config merge (install.ps1 functions alone)
+        shell: powershell
+        run: |
+          & .\install\windows\test-config-merge.ps1
+          exit $LASTEXITCODE
+      - name: Build the installer zip
+        shell: bash
+        run: bash install/build-installer-zip.sh
+      - name: Install, update, failed update, update again
+        shell: powershell
+        run: |
+          $zip = Get-ChildItem install\dist\ambitagent-client-*.zip | Select-Object -First 1
+          & .\install\windows\test-upgrade.ps1 -Zip $zip.FullName
+          exit $LASTEXITCODE
+
+  macos:
+    name: macOS install, update, failed update
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the installer zip
+        run: bash install/build-installer-zip.sh
+      - name: Install, update, failed update, update again
+        run: bash install/macos/test-upgrade.sh install/dist/ambitagent-client-*.zip
