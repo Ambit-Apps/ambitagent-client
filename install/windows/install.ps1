@@ -124,7 +124,7 @@ if ($ExistingConfig.Count -gt 0) {
     # runtime otherwise ends in a silent 4401 loop behind an installer
     # that reported success. The env override has always worked; it just
     # appeared nowhere on screen.
-    if ($ExistingConfig.ContainsKey('ENROLLMENT_TOKEN')) {
+    if ($ExistingConfig.Contains('ENROLLMENT_TOKEN')) {
         Write-Info "  Reusing the enrollment token already on this machine."
         Write-Info "  To point it at a DIFFERENT runtime, set AMBIT_ENROLLMENT_TOKEN"
         Write-Info "  to the new token before running install.bat."
