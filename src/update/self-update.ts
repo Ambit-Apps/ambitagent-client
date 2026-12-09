@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir, userInfo } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, posix, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from '../config.js';
 import type { Logger } from '../log.js';
@@ -77,12 +77,15 @@ export function installedAppDir(
   home: string = homedir(),
 ): string {
   return platform === 'windows'
-    ? join(env.ProgramFiles || 'C:\\Program Files', 'Ambit Agent', 'app')
-    : join(home, 'Library', 'Application Support', 'Ambit Agent', 'app');
+    ? win32.join(env.ProgramFiles || 'C:\\Program Files', 'Ambit Agent', 'app')
+    : posix.join(home, 'Library', 'Application Support', 'Ambit Agent', 'app');
 }
 
 export function isInstalledCopy(appRoot: string, platform: UpdatePlatform, expected: string): boolean {
-  const norm = (p: string) => resolve(p).replace(/[\\/]+$/, '');
+  // The path rules of the platform being checked, not the one running this:
+  // identical on a real install, and lets the tests run on any machine.
+  const path = platform === 'windows' ? win32 : posix;
+  const norm = (p: string) => path.resolve(p).replace(/[\\/]+$/, '');
   const a = norm(appRoot);
   const b = norm(expected);
   return platform === 'windows' ? a.toLowerCase() === b.toLowerCase() : a === b;
