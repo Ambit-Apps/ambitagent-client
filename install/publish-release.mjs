@@ -9,6 +9,10 @@
  *   node install/publish-release.mjs --admin https://ambitagent-prod.herokuapp.com
  *   node install/publish-release.mjs --admin http://localhost:3100 --notes "chrome throttling flags"
  *   node install/publish-release.mjs --admin ... --dry-run
+ *   node install/publish-release.mjs --admin ... --yes      # no confirmation (CI)
+ *
+ * Before uploading it names the admin and waits: [y/N] for staging/dev/
+ * localhost, the word `production` for anything else.
  *
  * Auth: a staff JWT, from AMBIT_ADMIN_TOKEN or --token. Get one by
  * signing into the portal and copying `ambit_authToken` out of
@@ -162,13 +166,25 @@ async function logIn() {
       process.exit(1);
     }
     // `api` goes in alongside the token because the two belong together —
-    // a token is only valid against the admin that issued it. This is the
-    // same "last login wins" contract dev-runner already documents, so a
-    // publish to production does retarget dev-runner's default. Pass
-    // --api to it, or log in again, to point somewhere else.
-    saveCreds({ api: adminUrl, email, token: body.token });
+    // a token is only valid against the admin that issued it.
+    //
+    // But NOT when the saved session belongs to a different admin. It used
+    // to be "last login wins", which meant publishing a test release to
+    // staging silently pointed dev-runner (and every `upload` after it) at
+    // staging, or replaced a production session with a staging one. A
+    // session for another admin is used for this publish and not saved.
+    const saved = readCreds();
+    const savedApi = String(saved.api ?? '').replace(/\/+$/, '');
     const hours = Math.round((body.expires_in ?? 86400) / 3600);
-    console.log(`Signed in. Saved to ${CRED_FILE} — good for about ${hours}h.\n`);
+    if (!savedApi || savedApi === adminUrl) {
+      saveCreds({ api: adminUrl, email, token: body.token });
+      console.log(`Signed in. Saved to ${CRED_FILE} — good for about ${hours}h.\n`);
+    } else {
+      console.log(
+        `Signed in for this publish only. ${CRED_FILE} stays signed in to\n` +
+          `${savedApi}, so dev-runner keeps pointing where it was.\n`,
+      );
+    }
     return body.token;
   } finally {
     rl.close();
@@ -278,6 +294,36 @@ console.log(`  ${''.padEnd(8)} ${'total'.padEnd(42)} ${(total / 1024).toFixed(1)
 if (DRY) {
   console.log(`\nDry run — nothing uploaded. Would POST to ${adminUrl}/rest/client-releases`);
   process.exit(0);
+}
+
+// ── SAY WHERE, AND WAIT ──
+//
+// A publish is what every customer's Update button offers next, and the
+// login this script reuses is shared with dev-runner, so the admin it
+// talks to is one stale config away from not being the one you meant.
+// Name it and wait for a person. Production asks for the word itself.
+// --yes skips the question (CI); it does not skip the line naming it.
+const host = (() => {
+  try { return new URL(adminUrl).host; } catch { return adminUrl; }
+})();
+const looksLikeTest = /(^|[.-])(stage|staging|dev|test)([.-]|$)|^localhost|^127\.|^\[::1\]/i.test(host);
+console.log(
+  `\nPublishing to ${host}` +
+    (looksLikeTest ? '' : '  ← PRODUCTION: every customer\'s Update button will offer this release'),
+);
+if (!argv.includes('--yes')) {
+  if (!process.stdin.isTTY) {
+    console.error('No terminal to confirm on. Pass --yes to publish without asking.');
+    process.exit(1);
+  }
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const want = looksLikeTest ? 'y' : 'production';
+  const answer = (await rl.question(looksLikeTest ? 'Publish? [y/N] ' : 'Type production to publish: ')).trim().toLowerCase();
+  rl.close();
+  if (answer !== want && !(looksLikeTest && answer === 'yes')) {
+    console.log('Not published.');
+    process.exit(1);
+  }
 }
 
 // 3. Upload.
