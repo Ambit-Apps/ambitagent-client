@@ -6,6 +6,7 @@ import { createRealExecutor, CancelledError } from './runner/executor.js';
 import { startChromeManager } from './chrome/manager.js';
 import type { AdminToRuntime } from './protocol/ws.js';
 import { createSelfUpdater } from './update/self-update.js';
+import { hasStartLink, startLifecycle } from './lifecycle.js';
 
 /**
  * Daemon entry. Loads config, opens the outbound WebSocket, and hangs
@@ -19,6 +20,12 @@ import { createSelfUpdater } from './update/self-update.js';
 async function main(): Promise<void> {
   const config = loadConfig();
   const log = createLogger(config.logLevel);
+
+  // How the previous run on this computer ended, reported in every hello
+  // (lifecycle.ts). Read before anything else can fail.
+  const life = startLifecycle();
+  lifecycleForCrash = life;
+  log.info({ startedBy: life.startedBy, lastStop: life.lastStop }, 'previous run of this agent');
 
   // A long-lived daemon must never die from a stray async error. Seen in
   // the wild: Playwright's dialog auto-dismiss racing a beforeunload
@@ -53,7 +60,13 @@ async function main(): Promise<void> {
   // agents set AMBIT_CHROME_ENABLED=false and skip this.
   const chrome = startChromeManager(config, log);
 
-  const conn = createConnection(config, log);
+  const startLink = hasStartLink();
+  const conn = createConnection(config, log, () => ({
+    startedAt: life.startedAt,
+    startedBy: life.startedBy,
+    lastStop: life.lastStop,
+    startLink,
+  }));
   const executor = createRealExecutor(log, {
     adminUrl: config.adminUrl,
     enrollmentToken: config.enrollmentToken,
@@ -150,6 +163,9 @@ async function main(): Promise<void> {
 
   shutdown = async (signal: string) => {
     log.info({ signal }, 'shutdown signal received');
+    // 'self-update' tells the Windows wrapper NOT to start the agent again:
+    // the updater is about to replace the app folder and starts it itself.
+    life.recordStop(signal === 'self-update' ? 'update' : 'shutdown', signal);
     await conn.stop();
     // Kill the managed Chrome we launched so it doesn't outlive the
     // daemon. If the operator was running their own Chrome via
@@ -165,7 +181,11 @@ async function main(): Promise<void> {
   conn.start();
 }
 
+/** Set once main() has started the lifecycle record, so a fatal error can be written into it. */
+let lifecycleForCrash: ReturnType<typeof startLifecycle> | null = null;
+
 main().catch((err) => {
   console.error(err);
+  lifecycleForCrash?.recordStop('crash', (err as Error)?.message ?? String(err));
   process.exit(1);
 });

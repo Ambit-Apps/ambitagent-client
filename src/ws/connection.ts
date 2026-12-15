@@ -5,6 +5,7 @@ import type {
   RuntimeToAdmin,
   AdminToRuntime,
   HeartbeatMessage,
+  HelloMessage,
 } from '../protocol/ws.js';
 import type { Config } from '../config.js';
 import type { Logger } from '../log.js';
@@ -55,7 +56,16 @@ function parseAdminMessage(raw: string): AdminToRuntime | null {
   }
 }
 
-export function createConnection(config: Config, log: Logger): Connection {
+/**
+ * `helloExtras` adds the lifecycle fields (startedAt, startedBy, lastStop,
+ * startLink) to every hello — every reconnect repeats them, so the admin
+ * always has them even if the first hello was lost.
+ */
+export function createConnection(
+  config: Config,
+  log: Logger,
+  helloExtras: () => Partial<Omit<HelloMessage, 'type'>> = () => ({}),
+): Connection {
   const events = new EventEmitter();
   let ws: WebSocket | null = null;
   let state: State = 'idle';
@@ -134,6 +144,7 @@ export function createConnection(config: Config, log: Logger): Connection {
         os: osPlatform(),
         arch: osArch(),
         // chromeVersion filled in once Playwright is wired.
+        ...helloExtras(),
       };
       sendRaw(hello);
       startHeartbeat();

@@ -64,6 +64,8 @@ $InstallRoot   = 'C:\Program Files\Ambit Agent'
 $AppDir        = Join-Path $InstallRoot 'app'
 $BrowsersDir   = Join-Path $InstallRoot 'browsers'
 $WrapperFile   = Join-Path $InstallRoot 'run-daemon.ps1'
+$StartAgentFile = Join-Path $InstallRoot 'start-agent.ps1'
+$ProtocolKey   = 'HKLM:\SOFTWARE\Classes\ambit-agent'
 $DataDir       = 'C:\ProgramData\Ambit Agent'
 $LogsDir       = Join-Path $DataDir 'logs'
 $ConfigFile    = Join-Path $DataDir 'config'
@@ -98,6 +100,8 @@ function Restore-PreviousApp {
         # still exists here: it is only replaced after a successful build.
         $started = $false
         if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+            # The update switched the task off while it worked (see below).
+            try { Enable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null } catch { }
             try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; $started = $true } catch { }
         }
         if ($started) {
@@ -372,6 +376,12 @@ foreach ($d in @($InstallRoot, $BrowsersDir, $DataDir, $LogsDir)) {
 if (Test-Path $AppDir) {
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Write-Info "Stopping the running Ambit Agent..."
+        # Switched off first: the task also starts on unlock, on wake and
+        # every five minutes (2026-12-14), and one of those firing while
+        # the app folder is being moved aside would start the agent again
+        # inside it. Registering the task below switches it back on; a
+        # failed update switches it on in Restore-PreviousApp.
+        Disable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     }
     # The task's wrapper first (it would restart node), then every node
@@ -538,6 +548,63 @@ Copy-Item -Path $SrcWrapper -Destination $WrapperFile -Force
 $StaleVbs = Join-Path $InstallRoot 'run-daemon.vbs'
 if (Test-Path $StaleVbs) { Remove-Item -Path $StaleVbs -Force -ErrorAction SilentlyContinue }
 
+# --- Start Ambit link (ambit-agent://start) ---------------------------
+# 2026-12-14: an operator sat at a laptop whose agent was not running and
+# the only fix we could offer was "restart the computer". The portal now
+# shows a Start Ambit button when none of their computers is connected;
+# it opens ambit-agent://start, which runs this script.
+#
+# Written here rather than shipped as a file: the self-updater of an
+# already-installed computer downloads only install.ps1, run-daemon.ps1
+# and the zip, so a new sibling file would never reach those machines.
+#
+# It reads NOTHING from the link (the command below has no %1): any web
+# page can open an ambit-agent:// link, and all it can ever do is start
+# an agent that isn't running.
+$startAgent = @'
+# Ambit Agent -- the Start Ambit link (ambit-agent://start). Written by
+# install.ps1; replaced on every update. Takes no input from the link:
+# it only starts the agent when it is not already running.
+$ErrorActionPreference = 'SilentlyContinue'
+$TaskName = 'AmbitAgentRuntime'
+$Wrapper  = Join-Path $env:ProgramFiles 'Ambit Agent\run-daemon.ps1'
+$StateDir = 'C:\ProgramData\Ambit Agent\logs\state'
+
+$running = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
+    Where-Object { $_.CommandLine -and $_.CommandLine -like '*Ambit Agent\app\dist\main.js*' }
+if ($running) { exit 0 }
+
+# Tells the wrapper this start came from the link (shown to Ambit staff).
+try {
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $StateDir 'start-link.json') -Encoding ascii -Value ('{"at":"' + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ') + '"}')
+} catch { }
+
+try {
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    Start-Sleep -Seconds 5
+    $t = Get-ScheduledTask -TaskName $TaskName
+    if ($t -and $t.State -eq 'Running') { exit 0 }
+} catch { }
+
+# This user could not start the task, or it did not stay up: start the
+# wrapper directly. Its mutex keeps it to one copy per sign-in.
+Start-Process -FilePath 'conhost.exe' -WindowStyle Hidden -ArgumentList ('powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $Wrapper + '"')
+'@
+try {
+    [System.IO.File]::WriteAllText($StartAgentFile, ($startAgent -replace "`r?`n", "`r`n"), [System.Text.UTF8Encoding]::new($false))
+    New-Item -Path $ProtocolKey -Force | Out-Null
+    Set-ItemProperty -Path $ProtocolKey -Name '(default)' -Value 'URL:Ambit Agent'
+    New-ItemProperty -Path $ProtocolKey -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
+    New-Item -Path "$ProtocolKey\shell\open\command" -Force | Out-Null
+    Set-ItemProperty -Path "$ProtocolKey\shell\open\command" -Name '(default)' -Value (
+        "conhost.exe powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$StartAgentFile`"")
+    Write-Info "Installed the Start Ambit link (ambit-agent://start)."
+} catch {
+    # Never fail an install over the link: the agent works without it.
+    Write-Warn "Could not install the Start Ambit link: $($_.Exception.Message)"
+}
+
 # --- Scheduled Task registration -------------------------------------
 # Idempotence: remove any prior task before re-registering.
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -554,7 +621,33 @@ Write-Info "Registering Scheduled Task '$TaskName' (at logon of $RunAsUser)..."
 $action = New-ScheduledTaskAction `
     -Execute 'conhost.exe' `
     -Argument "powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$WrapperFile`""
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $RunAsUser
+# 2026-12-14: at logon ONLY was not enough. Waking a laptop or unlocking
+# it is not a logon, so an agent that had stopped stayed stopped until
+# the next Windows sign-in -- two Orion laptops sat offline for a day with
+# the operator at them. Four triggers now, each one "make sure it is
+# running"; with MultipleInstances IgnoreNew a trigger that fires while
+# the wrapper is up does nothing:
+#   - at logon (as before)
+#   - on unlock
+#   - on wake from sleep (System log, Power-Troubleshooter event 1)
+#   - every five minutes, while the user is signed in
+# Each extra trigger is optional: if Windows refuses one, the install
+# carries on with the others and says so.
+$triggers = @(New-ScheduledTaskTrigger -AtLogOn -User $RunAsUser)
+try {
+    $cls = Get-CimClass -Namespace 'ROOT\Microsoft\Windows\TaskScheduler' -ClassName 'MSFT_TaskSessionStateChangeTrigger'
+    $triggers += New-CimInstance -CimClass $cls -ClientOnly -Property @{ StateChange = 8; UserId = $RunAsUser; Enabled = $true }   # 8 = unlock
+} catch { Write-Warn "Could not add the on-unlock trigger: $($_.Exception.Message)" }
+try {
+    $cls = Get-CimClass -Namespace 'ROOT\Microsoft\Windows\TaskScheduler' -ClassName 'MSFT_TaskEventTrigger'
+    $wake = '<QueryList><Query Id="0" Path="System"><Select Path="System">*[System[Provider[@Name=''Microsoft-Windows-Power-Troubleshooter''] and EventID=1]]</Select></Query></QueryList>'
+    $triggers += New-CimInstance -CimClass $cls -ClientOnly -Property @{ Subscription = $wake; Enabled = $true }
+} catch { Write-Warn "Could not add the on-wake trigger: $($_.Exception.Message)" }
+try {
+    $tick = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $tick.Repetition.Duration = ''   # repeat for as long as the task exists
+    $triggers += $tick
+} catch { Write-Warn "Could not add the five-minute check: $($_.Exception.Message)" }
 # LogonType Interactive: task fires ONLY when the user has an interactive
 # session (visible desktop). Perfect for showing Chrome when a run
 # triggers, and no stored password required.
@@ -566,16 +659,21 @@ $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `
-    -RestartCount 3 `
+    -MultipleInstances IgnoreNew `
+    -RestartCount 999 `
     -RestartInterval (New-TimeSpan -Minutes 1) `
     -ExecutionTimeLimit ([TimeSpan]::Zero)   # unlimited
-Register-ScheduledTask `
-    -TaskName $TaskName `
-    -Description 'Ambit Agent runtime daemon (user-session mode). Idle until admin sends a run_task; launches managed Chrome for headful agent runs.' `
-    -Action $action `
-    -Trigger $trigger `
-    -Principal $principal `
-    -Settings $settings | Out-Null
+$taskDescription = 'Ambit Agent runtime daemon (user-session mode). Idle until admin sends a run_task; launches managed Chrome for headful agent runs.'
+try {
+    Register-ScheduledTask -TaskName $TaskName -Description $taskDescription -Action $action `
+        -Trigger $triggers -Principal $principal -Settings $settings -ErrorAction Stop | Out-Null
+    Write-Info "Task starts the agent at logon, on unlock, on wake and every 5 minutes ($($triggers.Count) triggers)."
+} catch {
+    # Never leave a computer with no task at all over the extra triggers.
+    Write-Warn "Windows refused the extra triggers ($($_.Exception.Message)); registering at-logon only."
+    Register-ScheduledTask -TaskName $TaskName -Description $taskDescription -Action $action `
+        -Trigger $triggers[0] -Principal $principal -Settings $settings | Out-Null
+}
 
 # Try to start it now IF the run-as user matches the current interactive
 # session. When installer is run by (elevated) UserA for a task that
@@ -655,6 +753,8 @@ Write-Host "  Task status:      Get-ScheduledTask -TaskName $TaskName | Format-L
 Write-Host "  Tail stdout:      Get-Content -Wait -Tail 30 '$(Join-Path $LogsDir 'stdout.log')'"
 Write-Host "  Tail stderr:      Get-Content -Wait -Tail 30 '$(Join-Path $LogsDir 'stderr.log')'"
 Write-Host "  Restart:          Stop-ScheduledTask -TaskName $TaskName; Start-ScheduledTask -TaskName $TaskName"
+Write-Host "  Start it:         open ambit-agent://start (the portal's Start Ambit button), or Start-ScheduledTask -TaskName $TaskName"
+Write-Host "  Why it stopped:   Get-Content '$(Join-Path $LogsDir 'state\agent-alive.json')' (and agent-stop.json / agent-exit.json)"
 Write-Host "  Edit config:      notepad '$ConfigFile'  # then restart"
 Write-Host "  Chrome policy:    node '$PolicyTool'           # report"
 Write-Host "                    node '$PolicyTool' --apply   # allow DevTools"

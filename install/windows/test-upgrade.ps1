@@ -140,6 +140,17 @@ $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 Check ([bool]$task) 'scheduled task registered'
 $taskUser = if ($task) { [string]$task.Principal.UserId } else { '' }
 Check (Test-Path -LiteralPath (Join-Path $AppDir 'dist\main.js')) 'dist\main.js built'
+# 2026-12-14: the agent must come back without a Windows sign-in.
+$kinds = if ($task) { @($task.Triggers | ForEach-Object { $_.CimClass.CimClassName }) } else { @() }
+Check ($kinds -contains 'MSFT_TaskLogonTrigger') 'task starts at logon'
+Check ($kinds -contains 'MSFT_TaskSessionStateChangeTrigger') 'task starts on unlock'
+Check ($kinds -contains 'MSFT_TaskEventTrigger') 'task starts on wake from sleep'
+Check ($kinds -contains 'MSFT_TaskTimeTrigger') 'task checks every five minutes'
+Check ($task -and $task.Settings.RestartCount -ge 999) "task restarts without giving up (RestartCount $($task.Settings.RestartCount))"
+Check ($task -and [string]$task.Settings.MultipleInstances -eq 'IgnoreNew') 'a trigger never starts a second copy'
+Check (Test-Path -LiteralPath 'C:\Program Files\Ambit Agent\start-agent.ps1') 'Start Ambit script installed'
+$cmd = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Classes\ambit-agent\shell\open\command' -ErrorAction SilentlyContinue).'(default)'
+Check ($cmd -and $cmd -like '*start-agent.ps1*' -and $cmd -notlike '*%1*') 'ambit-agent:// link registered, and it reads nothing from the link'
 
 # An operator's own line (a support-call fix) must survive every update.
 Add-Content -LiteralPath $ConfigFile -Value 'AMBIT_CHROME_DISABLE_GPU=1'

@@ -74,6 +74,20 @@ if ($svc) {
     }
 }
 
+# --- 3a. The wrapper first ---------------------------------------------
+# Since 2026-12-14 run-daemon.ps1 starts node again whenever it exits, so
+# it must go before node or it would bring the agent straight back.
+$wrappers = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.Name -match '^(powershell|pwsh)\.exe$' -and $_.CommandLine -and $_.CommandLine -like '*Ambit Agent*run-daemon.ps1*'
+}
+foreach ($w in $wrappers) { Stop-Process -Id $w.ProcessId -Force -ErrorAction SilentlyContinue }
+$daemonByCmd = Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -like "*$InstallRoot*" }
+foreach ($n in $daemonByCmd) { Stop-Process -Id $n.ProcessId -Force -ErrorAction SilentlyContinue }
+
+# --- 3b. The Start Ambit link ----------------------------------------
+Remove-Item -Path 'HKLM:\SOFTWARE\Classes\ambit-agent' -Recurse -Force -ErrorAction SilentlyContinue
+
 # --- 3. Kill any lingering daemon node.exe ---------------------------
 $daemonNodes = Get-Process node -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -and $_.Path -like "$InstallRoot\*" }

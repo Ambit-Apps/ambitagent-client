@@ -26,6 +26,43 @@ export interface HelloMessage {
   os: string;
   arch: string;
   chromeVersion?: string;
+  /**
+   * When this daemon process started (ISO). With lastStop, it answers "why
+   * was this computer offline" without asking the customer for a log file
+   * (2026-12-14: two Orion laptops sat offline with the operator at them).
+   * All four fields are optional: older clients never send them.
+   */
+  startedAt?: string;
+  /**
+   * What started it. 'task' = Windows started it (sign-in, unlock, wake
+   * or the five-minute check); 'restart' = the wrapper restarted it after
+   * it exited; 'start-link' = someone clicked Start Ambit in the portal;
+   * 'launchd' on a Mac; 'unknown' when not launched by an installer.
+   */
+  startedBy?: string;
+  /** How the previous run of the daemon on this computer ended; null when there is no record. */
+  lastStop?: LastStop | null;
+  /** The Start Ambit link (ambit-agent://start) is installed on this computer. */
+  startLink?: boolean;
+}
+
+/**
+ * How the daemon's previous run ended.
+ *   shutdown — it was told to stop (a signal) and stopped cleanly
+ *   update   — it stopped for a self-update
+ *   crash    — it hit a fatal error and recorded it
+ *   exited   — the wrapper saw it exit, with no reason recorded
+ *   unclean  — nothing recorded at all: killed, power off, sleep, sign-out.
+ *              `at` is then the last moment it was known to be alive.
+ */
+export interface LastStop {
+  how: 'shutdown' | 'update' | 'crash' | 'exited' | 'unclean';
+  at: string | null;
+  /** How long that run had been up, in seconds. */
+  ranSeconds?: number | null;
+  exitCode?: number | null;
+  /** Signal name or a short error message. Never config or credentials. */
+  detail?: string | null;
 }
 
 export interface HeartbeatMessage {

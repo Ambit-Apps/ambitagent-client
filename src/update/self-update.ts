@@ -257,6 +257,12 @@ Write-Host "Updating the Ambit Agent to $($cfg.version)."
 Write-Host 'Leave this window open. It takes a few minutes and closes by itself.'
 Write-Host ''
 
+# 0. Switch the task off while the app folder is replaced: it also starts
+#    the agent on unlock, on wake and every five minutes, and a start in
+#    the middle of the swap would hold the folder open. install.ps1
+#    registers it again (switched on); step 4 switches it on either way.
+try { Disable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null } catch {}
+
 # 1. The old daemon exits by itself once this window has opened. Wait for
 #    it: its working directory is the app folder, and Windows will not
 #    remove a folder a running process is sitting in.
@@ -303,6 +309,7 @@ if ($code -eq 0) {
 
 # 4. Whatever happened, leave the agent running. install.ps1 starts the
 #    task only when the elevated account is the task's user.
+try { Enable-ScheduledTask -TaskName $TaskName -ErrorAction Stop | Out-Null } catch {}
 $t = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($t -and $t.State -ne 'Running') {
     try { Start-ScheduledTask -TaskName $TaskName } catch { Write-Host "Could not start the agent: $($_.Exception.Message)" }
