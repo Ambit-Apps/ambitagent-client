@@ -41,10 +41,15 @@ interface Exit { exitCode?: number; at?: string }
  * Where the record lives. The Windows wrapper passes AMBIT_STATE_DIR (a
  * folder under the logs directory, which the installer already lets the
  * run-as user write); otherwise ~/.ambit/state.
+ *
+ * No Windows default to that folder on purpose (2026-12-15): a dev client
+ * (`npm run dev`) on a machine that also has the installed agent wrote
+ * its alive record into the INSTALLED agent's folder every minute, and
+ * the installed agent then reported a 26-hour run that never happened.
+ * Only the wrapper says which folder is the installed agent's.
  */
 export function stateDir(env: NodeJS.ProcessEnv = process.env, platform: string = process.platform): string {
   if (env['AMBIT_STATE_DIR']) return env['AMBIT_STATE_DIR'];
-  if (platform === 'win32') return win32.join(env['ProgramData'] || 'C:\\ProgramData', 'Ambit Agent', 'logs', 'state');
   return join(homedir(), '.ambit', 'state');
 }
 

@@ -59,5 +59,7 @@ test('startLifecycle reports the last stop, clears it, and starts its own alive 
 
 test('state dir: the wrapper\'s folder wins, else the platform default', () => {
   assert.equal(stateDir({ AMBIT_STATE_DIR: 'X:\\s' }, 'win32'), 'X:\\s');
-  assert.equal(stateDir({ ProgramData: 'C:\\ProgramData' }, 'win32'), 'C:\\ProgramData\\Ambit Agent\\logs\\state');
+  // Without the wrapper's variable a Windows process is NOT the installed
+  // agent (a dev client), so it must never write into the installed folder.
+  assert.ok(!stateDir({ ProgramData: 'C:\\ProgramData' }, 'win32').includes('ProgramData'));
 });
