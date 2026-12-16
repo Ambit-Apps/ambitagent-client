@@ -12,6 +12,7 @@ import type {
 import type { Logger } from '../log.js';
 import { launchBrowser } from './browser.js';
 import { buildAdminCapabilities } from './capabilities.js';
+import { createKeepAwake } from './keep-awake.js';
 
 /**
  * Real executor — mirrors `apps/api/src/worker.ts` on the admin side,
@@ -81,6 +82,8 @@ export interface ExecutorConfig {
 const nowTs = () => Date.now();
 
 export function createRealExecutor(log: Logger, config: ExecutorConfig): Executor {
+  // One for the daemon: held by every run, released when the last ends.
+  const keepAwake = createKeepAwake(log);
   return {
     async runTask(msg, emit, signal) {
       log.info(
@@ -127,6 +130,10 @@ export function createRealExecutor(log: Logger, config: ExecutorConfig): Executo
       // nothing. Declared out here because the failure and cancel paths
       // below need it just as much as the success path does.
       const runState = { sawOutcome: false };
+
+      // The computer must not fall asleep mid-run (keep-awake.ts). Held
+      // through a review too; the admin times a review out at 3 hours.
+      const releaseAwake = keepAwake.hold(msg.runId);
 
       try {
         // 1) Write every file.
@@ -405,6 +412,7 @@ export function createRealExecutor(log: Logger, config: ExecutorConfig): Executo
           });
         }
       } finally {
+        releaseAwake();
         // Cancelled runs ALWAYS close the browser (regardless of
         // AMBIT_CLOSE_AFTER_RUN) — the abort listener above already
         // fired it, but calling close() twice is harmless and covers
