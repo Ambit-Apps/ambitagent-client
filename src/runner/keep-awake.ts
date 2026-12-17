@@ -17,6 +17,9 @@
  *  - Closing a laptop's lid, pressing the power button or choosing Sleep
  *    still sleeps it. Those are a person's decision; we do not change anyone's
  *    power settings.
+ *  - It never holds on longer than 6 hours for one run (KEEP_AWAKE_MAX_MS).
+ *    A run that hangs must not become "my computer never sleeps any more":
+ *    after 6 hours that run's hold is let go even if it is still going.
  *  - It never fails or slows a run. If the helper can't start, the run goes
  *    ahead exactly as it did before this existed, and the log says so.
  *
@@ -25,7 +28,11 @@
  *          it if the daemon dies, so a crash can't leave the Mac awake.
  *  Windows a hidden PowerShell that calls SetThreadExecutionState
  *          (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) — the call video players use —
- *          and exits when the daemon's process is gone. Windows drops the
+ *          and exits when the daemon's process is gone. Started with no window
+ *          at all (windowsHide) and with none of the flags antivirus tools
+ *          read as hiding something (-ExecutionPolicy Bypass, -WindowStyle
+ *          Hidden): neither is needed, the call works under every execution
+ *          policy (tested Restricted, AllSigned, RemoteSigned, 2026-12-16). Windows drops the
  *          request the moment that process exits, so it can't outlive a crash.
  *  Linux   `systemd-inhibit` when present; otherwise nothing.
  *
@@ -34,6 +41,9 @@
  * AMBIT_KEEP_AWAKE=0.
  */
 import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+
+/** The longest one run may keep the computer awake: 6 hours (Jordan, 2026-12-16). */
+export const KEEP_AWAKE_MAX_MS = 6 * 3_600_000;
 
 type Spawn = (cmd: string, args: string[], opts: SpawnOptions) => ChildProcess;
 interface Log { info(o: Record<string, unknown>, m: string): void; warn(o: Record<string, unknown>, m: string): void }
@@ -49,7 +59,7 @@ export function keepAwakeCommand(platform: NodeJS.Platform, pid: number): { cmd:
       '[void][Ambit.Power]::SetThreadExecutionState([uint32]2147483649)',
       `while (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 20 }`,
     ].join('; ');
-    return { cmd: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', script] };
+    return { cmd: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-Command', script] };
   }
   if (platform === 'linux') {
     return { cmd: 'systemd-inhibit', args: ['--what=idle:sleep', '--who=Ambit Agent', '--why=An agent is running', '--mode=block', 'tail', `--pid=${pid}`, '-f', '/dev/null'] };
@@ -64,11 +74,25 @@ export interface KeepAwake {
   readonly holders: number;
 }
 
-export function createKeepAwake(log: Log, deps: { spawn?: Spawn; platform?: NodeJS.Platform; pid?: number; env?: NodeJS.ProcessEnv } = {}): KeepAwake {
+export function createKeepAwake(
+  log: Log,
+  deps: {
+    spawn?: Spawn;
+    platform?: NodeJS.Platform;
+    pid?: number;
+    env?: NodeJS.ProcessEnv;
+    maxMs?: number;
+    setTimer?: (fn: () => void, ms: number) => { unref?: () => unknown };
+    clearTimer?: (t: unknown) => void;
+  } = {},
+): KeepAwake {
   const spawn = deps.spawn ?? (nodeSpawn as Spawn);
   const platform = deps.platform ?? process.platform;
   const pid = deps.pid ?? process.pid;
   const env = deps.env ?? process.env;
+  const maxMs = deps.maxMs ?? KEEP_AWAKE_MAX_MS;
+  const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = deps.clearTimer ?? ((t) => clearTimeout(t as NodeJS.Timeout));
   let child: ChildProcess | null = null;
   let holders = 0;
 
@@ -103,13 +127,21 @@ export function createKeepAwake(log: Log, deps: { spawn?: Spawn; platform?: Node
       holders += 1;
       if (holders === 1) start();
       let released = false;
-      return () => {
+      const release = () => {
         if (released) return;
         released = true;
+        clearTimer(cap);
         holders = Math.max(0, holders - 1);
         if (holders === 0) stop();
-        void runId;
       };
+      // The hard limit. unref so the timer never keeps the daemon alive.
+      const cap = setTimer(() => {
+        if (released) return;
+        log.warn({ runId, hours: maxMs / 3_600_000 }, 'keep-awake: run passed the limit, letting the computer sleep again');
+        release();
+      }, maxMs);
+      cap.unref?.();
+      return release;
     },
     get holders() { return holders; },
   };
